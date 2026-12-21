@@ -32,6 +32,7 @@ class MessengerClient:
         self.gov_public_key = gov_public_key
         self.conns = {}  # data for each active connection
         self.certs = {}  # certificates of other users
+        self.key_pair = None  # own certificate key pair
 
 
     def generate_certificate(self, username: str) -> dict:
@@ -45,8 +46,8 @@ class MessengerClient:
         Returns:
             certificate: dict
         """
-        raise NotImplementedError("not implemented!")
-        certificate = {}
+        self.key_pair = generate_eg()
+        certificate = {"username": username, "public_key": self.key_pair["public"]}
         return certificate
 
 
@@ -61,7 +62,20 @@ class MessengerClient:
         Returns:
             None
         """
-        raise NotImplementedError("not implemented!")
+        # The CA signs str(certificate), as in test_messenger.py
+        if not verify_with_ecdsa(self.ca_public_key, str(certificate), signature):
+            raise ValueError("Tampering detected!")
+        self.certs[certificate["username"]] = certificate
+
+
+    def _shared_key(self, name: str) -> bytes:
+        """
+        v0: one fixed AES key per contact, from the two certificate keys.
+        """
+        if name not in self.conns:
+            secret = compute_dh(self.key_pair["private"], self.certs[name]["public_key"])
+            self.conns[name] = hmac_to_aes_key(secret, "v0-message-key")
+        return self.conns[name]
 
 
     def send_message(self, name: str, plaintext: str) -> tuple[dict, tuple[bytes, bytes]]:
@@ -75,9 +89,9 @@ class MessengerClient:
         Returns:
             (header, ciphertext): tuple(dict, tuple(bytes, bytes))
         """
-        raise NotImplementedError("not implemented!")
-        header = {}
-        ciphertext = ""
+        key = self._shared_key(name)
+        header = {"receiver_iv": gen_random_salt()}
+        ciphertext = encrypt_with_gcm(key, plaintext, header["receiver_iv"], str(header))
         return header, ciphertext
 
 
@@ -92,7 +106,8 @@ class MessengerClient:
         Returns:
             plaintext: str
         """
-        raise NotImplementedError("not implemented!")
         header, ciphertext = message
-        plaintext = ""
+        key = self._shared_key(name)
+        # Raises ValueError if the ciphertext, tag or header was changed
+        plaintext = decrypt_with_gcm(key, ciphertext, header["receiver_iv"], str(header))
         return plaintext
