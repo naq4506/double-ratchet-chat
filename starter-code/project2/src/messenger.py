@@ -33,6 +33,7 @@ class MessengerClient:
         self.conns = {}  # data for each active connection
         self.certs = {}  # certificates of other users
         self.key_pair = None  # own certificate key pair
+        self.username = None
 
 
     def generate_certificate(self, username: str) -> dict:
@@ -47,6 +48,7 @@ class MessengerClient:
             certificate: dict
         """
         self.key_pair = generate_eg()
+        self.username = username
         certificate = {"username": username, "public_key": self.key_pair["public"]}
         return certificate
 
@@ -68,14 +70,27 @@ class MessengerClient:
         self.certs[certificate["username"]] = certificate
 
 
-    def _shared_key(self, name: str) -> bytes:
+    def _connection(self, name: str) -> dict:
         """
-        v0: one fixed AES key per contact, from the two certificate keys.
+        v1: two chain keys per contact, one for each direction.
+        The DH secret is only a local variable and is not stored.
         """
         if name not in self.conns:
             secret = compute_dh(self.key_pair["private"], self.certs[name]["public_key"])
-            self.conns[name] = hmac_to_aes_key(secret, "v0-message-key")
+            self.conns[name] = {
+                "send": hmac_to_hmac_key(secret, f"chain:{self.username}->{name}"),
+                "receive": hmac_to_hmac_key(secret, f"chain:{name}->{self.username}"),
+            }
         return self.conns[name]
+
+
+    def _ratchet(self, chain_key: bytes) -> tuple[bytes, bytes]:
+        """
+        Symmetric ratchet step: returns (message key, next chain key).
+        """
+        message_key = hmac_to_aes_key(chain_key, "message-key")
+        next_chain_key = hmac_to_hmac_key(chain_key, "chain-key")
+        return message_key, next_chain_key
 
 
     def send_message(self, name: str, plaintext: str) -> tuple[dict, tuple[bytes, bytes]]:
@@ -89,9 +104,10 @@ class MessengerClient:
         Returns:
             (header, ciphertext): tuple(dict, tuple(bytes, bytes))
         """
-        key = self._shared_key(name)
+        conn = self._connection(name)
+        message_key, conn["send"] = self._ratchet(conn["send"])
         header = {"receiver_iv": gen_random_salt()}
-        ciphertext = encrypt_with_gcm(key, plaintext, header["receiver_iv"], str(header))
+        ciphertext = encrypt_with_gcm(message_key, plaintext, header["receiver_iv"], str(header))
         return header, ciphertext
 
 
@@ -107,7 +123,10 @@ class MessengerClient:
             plaintext: str
         """
         header, ciphertext = message
-        key = self._shared_key(name)
+        conn = self._connection(name)
+        message_key, next_chain_key = self._ratchet(conn["receive"])
         # Raises ValueError if the ciphertext, tag or header was changed
-        plaintext = decrypt_with_gcm(key, ciphertext, header["receiver_iv"], str(header))
+        plaintext = decrypt_with_gcm(message_key, ciphertext, header["receiver_iv"], str(header))
+        # Advance the chain only after successful decryption
+        conn["receive"] = next_chain_key
         return plaintext
