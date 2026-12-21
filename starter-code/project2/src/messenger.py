@@ -4,7 +4,7 @@
 # 
 # messenger.py
 # ______________
-# v2: Double Ratchet with DH ratchet (handout adaptation)
+# v3: Double Ratchet with DH ratchet + government access
 ###############################################################################
 from lib import (
     gen_random_salt,
@@ -16,6 +16,7 @@ from lib import (
     hkdf,
     encrypt_with_gcm,
     decrypt_with_gcm,
+    gov_encryption_data_str,
 )
 
 # Fixed HKDF / HMAC labels. The handout does not prescribe the strings.
@@ -219,9 +220,19 @@ class MessengerClient:
         mk, next_ck_s = self._ratchet(conn["ck_s"])
         conn["ck_s"] = next_ck_s
 
+        # Government access: fresh per-message key pair and IV.
+        gov_key_pair = generate_eg()
+        gov_key = compute_dh(gov_key_pair["private"], self.gov_public_key)
+        gov_key = hmac_to_aes_key(gov_key, gov_encryption_data_str)
+        iv_gov = gen_random_salt()
+        c_gov = encrypt_with_gcm(gov_key, mk, iv_gov)
+
         header = {
             "dh_pub": conn["dhs"]["public"],
             "receiver_iv": gen_random_salt(),
+            "v_gov": gov_key_pair["public"],
+            "c_gov": c_gov,
+            "iv_gov": iv_gov,
         }
         ciphertext = encrypt_with_gcm(
             mk,
@@ -238,7 +249,7 @@ class MessengerClient:
 
         Inputs:
             name: str
-            message: tuple[dict, tuple(bytes, bytes)]
+            message: tuple(dict, tuple(bytes, bytes))
 
         Returns:
             plaintext: str
