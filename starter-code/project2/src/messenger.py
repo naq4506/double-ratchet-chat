@@ -4,7 +4,7 @@
 # 
 # messenger.py
 # ______________
-# v4: Double Ratchet + DH ratchet + government access + skipped keys (Hardened)
+# v3 (fixed): Double Ratchet with DH ratchet + government access
 ###############################################################################
 from lib import (
     gen_random_salt,
@@ -19,32 +19,43 @@ from lib import (
     gov_encryption_data_str,
 )
 
+# Fixed HKDF / HMAC labels
 ROOT_INFO = "double-ratchet-root"
 MESSAGE_KEY_INFO = "message-key"
 CHAIN_KEY_INFO = "chain-key"
-MAX_SKIP = 1000
-
-REQUIRED_HEADER_BYTES_FIELDS = ("dh_pub", "receiver_iv", "v_gov", "c_gov", "iv_gov")
-REQUIRED_HEADER_INT_FIELDS = ("n", "pn")
+REQUIRED_HEADER_FIELDS = ("dh_pub", "receiver_iv", "v_gov", "iv_gov")
 
 
 class MessengerClient:
     def __init__(self, cert_authority_public_key: bytes, gov_public_key: bytes):
+        """
+        The certificate authority DSA public key is used to
+        verify the authenticity and integrity of certificates
+        of other users (see handout and receive_certificate)
+        """
         self.ca_public_key = cert_authority_public_key
         self.gov_public_key = gov_public_key
-        self.conns = {}
-        self.certs = {}
-        self.key_pair = None
+        self.conns = {}  # data for each active connection
+        self.certs = {}  # certificates of other users
+        self.key_pair = None  # own certificate key pair
         self.username = None
 
     def generate_certificate(self, username: str) -> dict:
+        """
+        Generate a certificate to be stored with the certificate authority.
+        The certificate must contain the field "username".
+        """
         if not isinstance(username, str) or not username:
             raise ValueError("Username must be a non-empty string")
         self.key_pair = generate_eg()
         self.username = username
-        return {"username": username, "public_key": self.key_pair["public"]}
+        certificate = {"username": username, "public_key": self.key_pair["public"]}
+        return certificate
 
     def receive_certificate(self, certificate: dict, signature: bytes) -> None:
+        """
+        Receive and store another user's certificate.
+        """
         if (
             not isinstance(certificate, dict)
             or "username" not in certificate
@@ -52,11 +63,16 @@ class MessengerClient:
         ):
             raise ValueError("Malformed certificate")
 
+        # The CA signs str(certificate), as in test_messenger.py
         if not verify_with_ecdsa(self.ca_public_key, str(certificate), signature):
             raise ValueError("Tampering detected!")
-        self.certs[certificate["username"]] = certificate
+        # Store a copy: later changes to the caller's dict must not change the key
+        self.certs[certificate["username"]] = dict(certificate)
 
     def _ratchet(self, chain_key: bytes) -> tuple[bytes, bytes]:
+        """
+        Symmetric ratchet step: returns (message key, next chain key).
+        """
         message_key = hmac_to_aes_key(chain_key, MESSAGE_KEY_INFO)
         next_chain_key = hmac_to_hmac_key(chain_key, CHAIN_KEY_INFO)
         return message_key, next_chain_key
@@ -66,109 +82,105 @@ class MessengerClient:
             raise ValueError("Unknown certificate for " + str(name))
         return self.certs[name]["public_key"]
 
-    def _clone_state(self, state: dict) -> dict:
-        return {
-            "rk": state["rk"],
-            "ck_s": state["ck_s"],
-            "ck_r": state["ck_r"],
-            "dhs": state["dhs"],
-            "dhr": state["dhr"],
-            "n_s": state["n_s"],
-            "n_r": state["n_r"],
-            "pn": state["pn"],
-            "skipped": dict(state["skipped"]),
-        }
-
     def _first_sender_state(self, name: str) -> dict:
+        """
+        Start a session as the first sender.
+
+        rk0 = DH(own cert private, peer cert public)
+        Then generate a fresh ratchet key pair and do one DH ratchet step
+        against the peer's certificate public key.
+        """
         if self.key_pair is None:
             raise ValueError("No own certificate key pair")
+
         peer_cert_public = self._peer_cert_public(name)
         rk0 = compute_dh(self.key_pair["private"], peer_cert_public)
+
         dhs = generate_eg()
         dhr = peer_cert_public
         dh = compute_dh(dhs["private"], dhr)
         rk, ck_s = hkdf(rk0, dh, ROOT_INFO)
+
+        # Delete intermediate DH secrets
         del rk0, dh
+
         return {
             "rk": rk,
             "ck_s": ck_s,
             "ck_r": None,
             "dhs": dhs,
             "dhr": dhr,
-            "n_s": 0,
-            "n_r": 0,
-            "pn": 0,
-            "skipped": {},
         }
 
     def _first_receiver_state(self, name: str) -> dict:
+        """
+        Tentative state for a receiver that has not stored a connection yet.
+
+        rk0 = DH(own cert private, peer cert public)
+        The receiver's certificate key pair is used as its first ratchet
+        key pair. The first received header will perform the first DH ratchet.
+        """
         if self.key_pair is None:
             raise ValueError("No own certificate key pair")
+
         peer_cert_public = self._peer_cert_public(name)
         rk0 = compute_dh(self.key_pair["private"], peer_cert_public)
+
         return {
             "rk": rk0,
             "ck_s": None,
             "ck_r": None,
             "dhs": self.key_pair,
             "dhr": None,
-            "n_s": 0,
-            "n_r": 0,
-            "pn": 0,
-            "skipped": {},
         }
 
     def _validate_header(self, header: dict) -> None:
+        """
+        Ensure header is a dictionary containing all required protocol fields
+        with valid byte types (including government escrow fields).
+        """
         if not isinstance(header, dict):
             raise ValueError("Header must be a dictionary")
-        for field in REQUIRED_HEADER_BYTES_FIELDS:
+        for field in REQUIRED_HEADER_FIELDS:
             if field not in header or not isinstance(header[field], bytes):
-                raise ValueError(f"Header missing or invalid bytes field: {field}")
-        for field in REQUIRED_HEADER_INT_FIELDS:
-            val = header.get(field)
-            if not isinstance(val, int) or isinstance(val, bool) or val < 0:
-                raise ValueError(f"Header missing or invalid counter field: {field}")
+                raise ValueError(f"Header missing or invalid field: {field}")
+        c_gov = header.get("c_gov")
+        if not (isinstance(c_gov, tuple) and len(c_gov) == 2
+                and all(isinstance(x, bytes) for x in c_gov)):
+            raise ValueError("Header missing or invalid field: c_gov")
 
-    def _skip_message_keys(self, state: dict, until: int) -> dict:
+    def _decrypt_and_advance(self, state: dict, header: dict, ciphertext: tuple[bytes, bytes]) -> tuple[str, dict]:
         """
-        Advance the receiving chain from n_r to `until`, storing skipped
-        message keys under (dhr, n) in state["skipped"].
-        Enforces strict monotonic progression and bounded storage size.
+        Decrypt one message against `state` and return (plaintext, new_state).
+
+        The input state is not mutated. The caller commits new_state only after
+        this function returns successfully.
         """
-        if until < state["n_r"]:
-            raise ValueError("Invalid message number: cannot rewind receiving chain")
-        if until - state["n_r"] > MAX_SKIP:
-            raise ValueError("Too many skipped messages")
+        self._validate_header(header)
+        hdr_dh = header["dh_pub"]
 
-        new_state = self._clone_state(state)
-        if state["ck_r"] is None:
-            if until > 0:
-                raise ValueError("Cannot skip messages: no receiving chain")
-            return new_state
+        if state["dhr"] == hdr_dh:
+            # Same remote ratchet key: symmetric receiving step only.
+            if state["ck_r"] is None:
+                raise ValueError("No receiving chain key for same ratchet key")
 
-        ck = state["ck_r"]
-        n = state["n_r"]
-        dhr = state["dhr"]
-        while n < until:
-            mk, ck = self._ratchet(ck)
-            # Bound skipped storage size so per-contact memory does not grow unboundedly
-            if len(new_state["skipped"]) >= MAX_SKIP:
-                oldest_key = next(iter(new_state["skipped"]))
-                del new_state["skipped"][oldest_key]
-            new_state["skipped"][(dhr, n)] = mk
-            n += 1
+            mk, next_ck_r = self._ratchet(state["ck_r"])
+            try:
+                plaintext = decrypt_with_gcm(
+                    mk,
+                    ciphertext,
+                    header["receiver_iv"],
+                    str(header),
+                )
+            finally:
+                del mk
 
-        new_state["ck_r"] = ck
-        new_state["n_r"] = n
-        return new_state
+            new_state = dict(state)
+            new_state["ck_r"] = next_ck_r
+            return plaintext, new_state
 
-    def _dh_ratchet_receive(self, state: dict, hdr_dh: bytes) -> dict:
-        """
-        Receive-side DH ratchet:
-          1. Receiving step with old dhs and new hdr_dh
-          2. Generate fresh dhs; sending step with new dhs and hdr_dh
-        Resets n_r and n_s, sets pn = old n_s.
-        """
+        # New remote ratchet public key: do the receiving DH ratchet step,
+        # then generate a new own ratchet key pair and do the sending step.
         dh_recv = compute_dh(state["dhs"]["private"], hdr_dh)
         rk1, ck_r_new = hkdf(state["rk"], dh_recv, ROOT_INFO)
         del dh_recv
@@ -178,28 +190,39 @@ class MessengerClient:
         rk2, ck_s_new = hkdf(rk1, dh_send, ROOT_INFO)
         del dh_send, rk1
 
-        new_state = self._clone_state(state)
-        new_state["rk"] = rk2
-        new_state["ck_r"] = ck_r_new
-        new_state["ck_s"] = ck_s_new
-        new_state["dhs"] = dhs_new
-        new_state["dhr"] = hdr_dh
-        new_state["pn"] = state["n_s"]
-        new_state["n_s"] = 0
-        new_state["n_r"] = 0
-        return new_state
+        mk, next_ck_r = self._ratchet(ck_r_new)
+        try:
+            plaintext = decrypt_with_gcm(
+                mk,
+                ciphertext,
+                header["receiver_iv"],
+                str(header),
+            )
+        finally:
+            del mk, ck_r_new
+
+        new_state = {
+            "rk": rk2,
+            "ck_s": ck_s_new,
+            "ck_r": next_ck_r,
+            "dhs": dhs_new,
+            "dhr": hdr_dh,
+        }
+        return plaintext, new_state
 
     def send_message(self, name: str, plaintext: str) -> tuple[dict, tuple[bytes, bytes]]:
+        """
+        Generate the message to be sent to another user.
+        """
         if not isinstance(plaintext, str):
             raise ValueError("Plaintext must be a string")
 
-        conn = self._clone_state(self.conns[name]) if name in self.conns else self._first_sender_state(name)
+        # Prepare tentative connection state without committing yet
+        conn = dict(self.conns[name]) if name in self.conns else self._first_sender_state(name)
         if conn["ck_s"] is None:
             raise ValueError("No sending chain key")
 
         mk, next_ck_s = self._ratchet(conn["ck_s"])
-        n = conn["n_s"]
-        pn = conn["pn"]
 
         try:
             # Government access: fresh per-message key pair and IV.
@@ -213,71 +236,64 @@ class MessengerClient:
             header = {
                 "dh_pub": conn["dhs"]["public"],
                 "receiver_iv": gen_random_salt(),
-                "n": n,
-                "pn": pn,
                 "v_gov": gov_key_pair["public"],
                 "c_gov": c_gov,
                 "iv_gov": iv_gov,
             }
             del gov_key_pair
 
-            ciphertext = encrypt_with_gcm(mk, plaintext, header["receiver_iv"], str(header))
+            ciphertext = encrypt_with_gcm(
+                mk,
+                plaintext,
+                header["receiver_iv"],
+                str(header),
+            )
         finally:
             del mk
 
+        # Commit updated chain key and connection state only after full success
         conn["ck_s"] = next_ck_s
-        conn["n_s"] = n + 1
         self.conns[name] = conn
         return header, ciphertext
 
     def receive_message(self, name: str, message: tuple[dict, tuple[bytes, bytes]]) -> str:
+        """
+        Decrypt a message received from another user.
+        """
         if not isinstance(message, (tuple, list)) or len(message) != 2:
             raise ValueError("Malformed message")
 
         header, ciphertext = message
+        if not (isinstance(ciphertext, tuple) and len(ciphertext) == 2
+                and all(isinstance(x, bytes) for x in ciphertext)):
+            raise ValueError("Malformed ciphertext")
         self._validate_header(header)
 
-        state = self.conns[name] if name in self.conns else self._first_receiver_state(name)
+        known = name in self.conns
+        state = self.conns[name] if known else self._first_receiver_state(name)
 
-        # 1. Try a skipped message key for this (dh_pub, n).
-        key = (header["dh_pub"], header["n"])
-        if key in state["skipped"]:
-            mk = state["skipped"][key]
-            try:
-                plaintext = decrypt_with_gcm(mk, ciphertext, header["receiver_iv"], str(header))
-            finally:
-                del mk
-            new_state = self._clone_state(state)
-            del new_state["skipped"][key]
-            self.conns[name] = new_state
+        # More messages from the session the peer opened while we kept ours
+        crossed = state.get("crossed")
+        if crossed and header["dh_pub"] == crossed["dhr"]:
+            plaintext, crossed = self._decrypt_and_advance(crossed, header, ciphertext)
+            self.conns[name] = {**state, "crossed": crossed}
             return plaintext
 
-        # 2. New remote ratchet key? Validate skip budgets before expensive DH ops.
-        if header["dh_pub"] != state["dhr"]:
-            prev_skip = header["pn"] - state["n_r"]
-            if prev_skip < 0:
-                raise ValueError("Invalid previous chain length")
-            if prev_skip + header["n"] > MAX_SKIP:
-                raise ValueError("Too many skipped messages across ratchet step")
-
-            state = self._skip_message_keys(state, header["pn"])
-            state = self._dh_ratchet_receive(state, header["dh_pub"])
-
-        # 3. Skip current chain up to header n (raises ValueError if n < n_r).
-        state = self._skip_message_keys(state, header["n"])
-
-        # 4. Derive mk for n and decrypt.
-        if state["ck_r"] is None:
-            raise ValueError("No receiving chain")
-
-        mk, next_ck_r = self._ratchet(state["ck_r"])
         try:
-            plaintext = decrypt_with_gcm(mk, ciphertext, header["receiver_iv"], str(header))
-        finally:
-            del mk
+            plaintext, new_state = self._decrypt_and_advance(state, header, ciphertext)
+        except ValueError:
+            # Both sides may have sent first. Only possible if we opened the
+            # session and have not yet received anything on it.
+            if not (known and state["ck_r"] is None):
+                raise
+            plaintext, peer = self._decrypt_and_advance(
+                self._first_receiver_state(name), header, ciphertext)
+            # Both sides must pick the same session: the smaller username wins
+            if self.username > name:
+                new_state = peer
+            else:
+                # Keep our session; keep only the receiving chain of theirs
+                new_state = {**state, "crossed": {**peer, "rk": None, "ck_s": None, "dhs": None}}
 
-        new_state = self._clone_state(state)
-        new_state["ck_r"] = next_ck_r
-        new_state["n_r"] = state["n_r"] + 1
         self.conns[name] = new_state
         return plaintext
